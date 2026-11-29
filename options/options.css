@@ -1,5 +1,8 @@
 /* ===== Generation scope ===== */
-.generation-scope { margin: 16px 0; }
+.generation-scope-card { padding: 20px; margin-bottom: 16px; }
+.generation-scope { margin: 0; }
+.generation-scope-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.generation-scope-controls select { flex: 1 1 240px; }
 .parameter-mode { margin-top: 8px; width: 100%; }
 .parameter-mode[hidden] { display: none; }
 .parameter-origin { display: block; margin-top: 4px; }

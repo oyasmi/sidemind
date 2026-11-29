@@ -160,6 +160,14 @@ const AttachmentStore = (() => {
     });
   }
 
+  async function hasRecords() {
+    const count = await transaction(['metadata'], 'readonly', (tx, set) => {
+      const request = tx.objectStore('metadata').count();
+      request.onsuccess = () => set(request.result || 0);
+    });
+    return count > 0;
+  }
+
   function assertSupported(refs, apiType) {
     refs.forEach((ref) => {
       if (apiType === 'chat' && ref.kind !== 'image' && ref.mime !== 'application/pdf') {
@@ -204,5 +212,5 @@ const AttachmentStore = (() => {
     return body;
   }
 
-  return { MAX_COUNT, MAX_REQUEST_BYTES, TYPES, validate, put, get, pin, references, collect, hydrate, assertSupported };
+  return { MAX_COUNT, MAX_REQUEST_BYTES, TYPES, validate, put, get, pin, references, collect, hasRecords, hydrate, assertSupported };
 })();

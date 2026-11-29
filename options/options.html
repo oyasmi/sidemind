@@ -67,6 +67,16 @@
                 <p>Control how your assistant responds.</p>
               </div>
             </div>
+            <div class="settings-card generation-scope-card">
+              <div class="parameter-group generation-scope">
+                <label for="generationScope">Apply generation settings to</label>
+                <div class="generation-scope-controls">
+                  <select id="generationScope" class="select-input"></select>
+                  <button id="resetGenerationScope" class="btn btn-small" type="button">Use inherited settings</button>
+                </div>
+                <small id="generationScopeHelp" class="parameter-description"></small>
+              </div>
+            </div>
             <div class="settings-card">
               <div class="setting-row">
                 <div>
@@ -76,7 +86,6 @@
                 <input id="streamSelector" class="switch-input" type="checkbox" aria-describedby="streamHelp" />
               </div>
             </div>
-            <div class="parameter-group generation-scope"><label for="generationScope">Apply generation settings to</label><select id="generationScope" class="select-input"></select><small id="generationScopeHelp" class="parameter-description"></small><button id="resetGenerationScope" class="btn btn-small" type="button">Use inherited settings</button></div>
             <details class="advanced-settings">
               <summary>Advanced model parameters<span>Optional · varies by model</span></summary>
               <div class="advanced-content">

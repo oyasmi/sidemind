@@ -151,7 +151,7 @@ const ResponsesProtocol = (() => {
     delete message.completionUnconfirmed;
   }
 
-  function applyEvent(event, message) {
+  function applyEvent(event, message, { deferProject = false } = {}) {
     if (!event || typeof event !== 'object') throw apiError({}, 'Invalid streaming event');
     const current = runtime(message);
     if (Number.isInteger(event.sequence_number)) {
@@ -226,7 +226,7 @@ const ResponsesProtocol = (() => {
       default:
         return false;
     }
-    project(message);
+    if (!deferProject) project(message);
     return true;
   }
 

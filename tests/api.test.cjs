@@ -1557,3 +1557,188 @@ test('both adapters hydrate only the user turn being answered and preserve store
     assert.equal(old.attachments[0].id, 'missing-old-file');
   }
 });
+
+test('streaming falls back to JSON payloads, rejects HTML pages, and extracts diverse HTTP error bodies', async () => {
+  const context = sidebar();
+  const { app } = context;
+  const provider = { id: 'p', apiType: 'chat', baseUrl: 'https://example.com/v1', apiKey: 'sk-secret', models: [{ id: 'test-model' }] };
+  app.state.config.stream = true;
+
+  // 1. Provider ignores stream: true and returns application/json answer
+  context.fetch = async () => Response.json({ choices: [{ message: { content: 'JSON fallback answer' }, finish_reason: 'stop' }] });
+  const jsonAnswer = {};
+  await app.streamResponse(provider, jsonAnswer, new AbortController().signal);
+  assert.equal(jsonAnswer.content, 'JSON fallback answer');
+
+  // 2. Provider returns HTTP 200 application/json with an error object
+  context.fetch = async () => Response.json({ error: { message: 'Quota exceeded', code: 'insufficient_quota' } });
+  await assert.rejects(app.streamResponse(provider, {}, new AbortController().signal), /API Error: Quota exceeded/);
+
+  // 3. Misconfigured baseUrl returns HTML page
+  context.fetch = async () => new Response('<!doctype html><html><body>Login</body></html>', {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' }
+  });
+  await assert.rejects(app.streamResponse(provider, {}, new AbortController().signal), /HTML page/);
+
+  // 4. FastAPI/vLLM { detail } and plain-text error bodies are preserved even when statusText is empty
+  context.fetch = async () => new Response(JSON.stringify({ detail: 'Model overloaded' }), {
+    status: 503,
+    statusText: '',
+    headers: { 'Content-Type': 'application/json' }
+  });
+  await assert.rejects(app.streamResponse(provider, {}, new AbortController().signal), /Model overloaded/);
+
+  context.fetch = async () => new Response('Bad gateway from proxy (sk-secret)', {
+    status: 502,
+    statusText: '',
+    headers: { 'Content-Type': 'text/plain' }
+  });
+  await assert.rejects(app.streamResponse(provider, {}, new AbortController().signal), (error) => {
+    assert.match(error.message, /Bad gateway from proxy/);
+    assert.equal(error.message.includes('sk-secret'), false, 'API key is redacted from plain-text errors');
+    return true;
+  });
+
+  // 5. Malformed SSE stream surfaces actionable notice instead of generic empty completion
+  const malformed = {};
+  await app.processStream(
+    new Response('data: not-json\n\n', { headers: { 'Content-Type': 'text/event-stream' } }),
+    malformed,
+    new AbortController().signal,
+    app.getAdapter(provider)
+  );
+  assert.equal(malformed.streamParseErrors, 1);
+  assert.match(app.responseCompletionNotice(malformed), /malformed streaming data/i);
+});
+
+test('scroll state resets when returning to the bottom and skips redundant draft refreshes', () => {
+  const context = sidebar();
+  const result = vm.runInContext(`
+    elements.messagesList = { scrollTop: 500, scrollHeight: 1000, clientHeight: 500 };
+    elements.scrollBottomBtn = null;
+    state.readingResponse = true;
+    state.isStreaming = true;
+    state.followOutput = false;
+    handleScroll();
+    const afterBottom = { readingResponse: state.readingResponse, followOutput: state.followOutput, userScrolledUp: state.userScrolledUp };
+
+    let historyRefreshes = 0;
+    let panelRefreshes = 0;
+    refreshHistory = () => { historyRefreshes += 1; };
+    renderConversationPanel = () => { panelRefreshes += 1; };
+    updateDraftConflict = () => {};
+    savedDrafts = { s1: { text: 'hello', attachments: [] } };
+    state.drafts = { s1: { text: 'hello', attachments: [] } };
+    followStoredDrafts({ s1: { text: 'hello', attachments: [] } });
+    const unchanged = { historyRefreshes, panelRefreshes };
+    followStoredDrafts({ s1: { text: 'hello world', attachments: [] } });
+    const textOnly = { historyRefreshes, panelRefreshes };
+    followStoredDrafts({ s1: { text: 'hello world', attachments: [] }, s2: { text: 'new draft', attachments: [] } });
+    const addedDraft = { historyRefreshes, panelRefreshes };
+    ({ afterBottom, unchanged, textOnly, addedDraft });
+  `, context);
+
+  assert.deepEqual(plain(result.afterBottom), { readingResponse: false, followOutput: true, userScrolledUp: false });
+  assert.deepEqual(plain(result.unchanged), { historyRefreshes: 0, panelRefreshes: 0 });
+  assert.deepEqual(plain(result.textOnly), { historyRefreshes: 0, panelRefreshes: 0 });
+  assert.deepEqual(plain(result.addedDraft), { historyRefreshes: 1, panelRefreshes: 0 });
+});
+
+test('sync config shards payloads over 8 KB transparently, cleans up stale chunks, and enforces 96 KB cap', async () => {
+  const backing = {};
+  const syncArea = {
+    QUOTA_BYTES_PER_ITEM: 8192,
+    QUOTA_BYTES: 102400,
+    async get(keys) {
+      return Object.fromEntries((keys || Object.keys(backing)).filter((k) => k in backing).map((k) => [k, structuredClone(backing[k])]));
+    },
+    async set(data) {
+      for (const [k, v] of Object.entries(data)) {
+        const size = new TextEncoder().encode(JSON.stringify(v)).length + k.length;
+        assert.ok(size <= 8192, `chunk ${k} (${size} bytes) must fit within 8192-byte item limit`);
+        backing[k] = structuredClone(v);
+      }
+    },
+    async remove(keys) {
+      keys.forEach((k) => delete backing[k]);
+    }
+  };
+  const context = loadScript('options/options.js', { chrome: { storage: { sync: syncArea, onChanged: { addListener() {} } } } });
+  const { writeSyncConfig, readSyncConfig, resolveSyncedConfigChange } = vm.runInContext(
+    '({ writeSyncConfig, readSyncConfig, resolveSyncedConfigChange })',
+    context
+  );
+
+  // Small config stays in a single `config` key
+  const small = { theme: 'dark', systemPrompts: [{ id: 'default', name: 'Default', content: 'Hi' }] };
+  await writeSyncConfig(small);
+  assert.deepEqual(Object.keys(backing), ['config']);
+  assert.deepEqual(plain(await readSyncConfig()), small);
+
+  // Large UTF-8 Chinese config (>8 KB) shards transparently and round-trips identically
+  const large = {
+    theme: 'light',
+    systemPrompts: [
+      { id: 'default', name: 'Default', content: 'Be helpful.' },
+      { id: 'cn', name: '中文助手', content: '中文提示词，包含引号"和反斜杠\\与表情🚀。'.repeat(600) }
+    ]
+  };
+  await writeSyncConfig(large);
+  assert.equal(backing.config.__chunked, true);
+  assert.ok(backing.config.chunks >= 3);
+  assert.deepEqual(plain(await readSyncConfig()), large);
+
+  // resolveSyncedConfigChange reconstructs directly from atomic onChanged payload
+  const changes = Object.fromEntries(Object.entries(backing).map(([k, v]) => [k, { newValue: structuredClone(v) }]));
+  assert.deepEqual(plain(await resolveSyncedConfigChange(changes)), large);
+
+  // Shrinking back below 8 KB collapses to single `config` key and removes stale chunks
+  await writeSyncConfig(small);
+  assert.deepEqual(Object.keys(backing), ['config']);
+  assert.deepEqual(plain(await readSyncConfig()), small);
+
+  // Exceeding 96 KB throws SyncQuotaError without writing
+  const huge = { systemPrompts: [{ id: 'huge', name: 'Huge', content: '中'.repeat(40000) }] };
+  await assert.rejects(writeSyncConfig(huge), (error) => error.name === 'SyncQuotaError' && /96 KB/.test(error.message));
+});
+
+test('hasPendingStashes, highlightCode guard, search attachments, and API key normalization work as expected', async () => {
+  const sidebarCtx = sidebar();
+  const sidebarChecks = await vm.runInContext(`(async () => {
+    let localKeys = ['session:1', 'drafts'];
+    globalThis.chrome = { storage: { local: { getKeys: async () => localKeys } } };
+    const clean = await hasPendingStashes();
+    localKeys = ['session:1', 'pending:page:1'];
+    const dirty = await hasPendingStashes();
+
+    let hljsCalls = 0;
+    globalThis.hljs = { getLanguage: () => true, highlight: () => { hljsCalls += 1; return { value: '' }; } };
+    const largeCode = { className: 'language-json', textContent: 'x'.repeat(50001), innerHTML: '', classList: { add() {} } };
+    const lang = highlightCode(largeCode);
+
+    state.sessions.att = { title: 'Notes', messages: [{ id: 'm1', role: 'user', content: '', attachments: [{ name: 'quarterly-report.pdf' }] }] };
+    const searchHit = sessionSearchText('att').includes('quarterly-report.pdf');
+
+    const chatAccept = attachmentAcceptForProvider({ apiType: 'chat' });
+    const respAccept = attachmentAcceptForProvider({ apiType: 'responses' });
+    return { clean, dirty, hljsCalls, lang, searchHit, chatAccept, respAccept };
+  })()`, sidebarCtx);
+
+  assert.equal(sidebarChecks.clean, false);
+  assert.equal(sidebarChecks.dirty, true);
+  assert.equal(sidebarChecks.hljsCalls, 0);
+  assert.equal(sidebarChecks.lang, 'json');
+  assert.equal(sidebarChecks.searchHit, true);
+  assert.equal(sidebarChecks.chatAccept.includes('.pdf'), true);
+  assert.equal(sidebarChecks.chatAccept.includes('.py'), false);
+  assert.equal(sidebarChecks.respAccept.includes('.py'), true);
+
+  const optionsCtx = loadScript('options/options.js');
+  const { normalizeApiKey, hasInvalidHeaderChars } = vm.runInContext('({ normalizeApiKey, hasInvalidHeaderChars })', optionsCtx);
+  assert.equal(normalizeApiKey('  Bearer sk-12345  '), 'sk-12345');
+  assert.equal(normalizeApiKey('bearer   sk-abc'), 'sk-abc');
+  assert.equal(hasInvalidHeaderChars('sk-12345'), false);
+  assert.equal(hasInvalidHeaderChars('sk-中文'), true);
+  assert.equal(hasInvalidHeaderChars('sk-with space'), true);
+});

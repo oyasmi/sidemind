@@ -68,15 +68,109 @@ async function requestProviderAccess(baseUrls) {
 // wrapping keeps Tab within the dialog rather than visiting browser chrome.
 document.addEventListener('keydown', handleDialogTab);
 
-// Both pages write the same sync item. Check its byte limit before committing
-// edits so a long role or model list gets an actionable error.
-function assertConfigFitsSync(config) {
-  const limit = chrome.storage.sync.QUOTA_BYTES_PER_ITEM || 8192;
-  const size = new TextEncoder().encode(JSON.stringify(config)).length + 'config'.length;
-  if (size > limit) {
-    const error = new Error('Settings exceed the sync size limit (8 KB). Shorten roles or remove unused models, then retry.');
+// Both pages write the same sync configuration. Small configs stay in a single
+// `config` key for compatibility; configs over the 8 KB per-item limit shard
+// transparently across `config:chunk:<n>` keys up to the 96 KB total budget.
+const SYNC_CONFIG_KEY = 'config';
+const SYNC_CHUNK_PREFIX = 'config:chunk:';
+const SYNC_TOTAL_LIMIT_BYTES = 96 * 1024;
+
+function utf8ByteLength(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+function splitUtf8Chunks(text, maxChunkBytes) {
+  const chunks = [];
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const char of text) {
+    // Account for JSON string escaping (quotes, backslashes, control chars).
+    const encodedLen = utf8ByteLength(JSON.stringify(char)) - 2;
+    if (chunk && chunkBytes + encodedLen > maxChunkBytes) {
+      chunks.push(chunk);
+      chunk = '';
+      chunkBytes = 0;
+    }
+    chunk += char;
+    chunkBytes += encodedLen;
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
+}
+
+function encodeSyncConfig(config) {
+  const itemLimit = chrome?.storage?.sync?.QUOTA_BYTES_PER_ITEM || 8192;
+  const totalLimit = Math.min(SYNC_TOTAL_LIMIT_BYTES, chrome?.storage?.sync?.QUOTA_BYTES || 102400);
+  const json = JSON.stringify(config);
+  const singleSize = utf8ByteLength(json) + SYNC_CONFIG_KEY.length;
+  if (singleSize <= itemLimit) {
+    return { chunked: false, payload: { [SYNC_CONFIG_KEY]: config }, chunkCount: 0, totalBytes: singleSize };
+  }
+  // Reserve headroom for the key name, surrounding quotes and JSON overhead.
+  const maxChunkBytes = Math.max(1024, itemLimit - 256);
+  const chunks = splitUtf8Chunks(json, maxChunkBytes);
+  const manifest = { __chunked: true, version: 1, chunks: chunks.length, rev: crypto.randomUUID() };
+  const payload = { [SYNC_CONFIG_KEY]: manifest };
+  let totalBytes = utf8ByteLength(JSON.stringify(manifest)) + SYNC_CONFIG_KEY.length;
+  chunks.forEach((part, index) => {
+    const key = `${SYNC_CHUNK_PREFIX}${index}`;
+    payload[key] = part;
+    totalBytes += utf8ByteLength(JSON.stringify(part)) + key.length;
+  });
+  if (totalBytes > totalLimit) {
+    const error = new Error('Settings exceed the sync size limit (96 KB). Shorten roles or remove unused models, then retry.');
     error.name = 'SyncQuotaError';
     throw error;
+  }
+  return { chunked: true, payload, chunkCount: chunks.length, totalBytes };
+}
+
+function assertConfigFitsSync(config) {
+  encodeSyncConfig(config);
+}
+
+async function readSyncConfig() {
+  const result = await chrome.storage.sync.get([SYNC_CONFIG_KEY]);
+  const stored = result?.[SYNC_CONFIG_KEY];
+  if (!stored) return null;
+  if (!stored.__chunked) return stored;
+  const count = Number(stored.chunks) || 0;
+  if (count <= 0) return null;
+  const keys = Array.from({ length: count }, (_, index) => `${SYNC_CHUNK_PREFIX}${index}`);
+  const parts = await chrome.storage.sync.get(keys);
+  const joined = keys.map((key) => parts?.[key]);
+  if (joined.some((part) => typeof part !== 'string')) {
+    throw new Error('Could not assemble synced settings.');
+  }
+  return JSON.parse(joined.join(''));
+}
+
+async function resolveSyncedConfigChange(changes) {
+  if (!changes?.[SYNC_CONFIG_KEY]?.newValue) return undefined;
+  const value = changes[SYNC_CONFIG_KEY].newValue;
+  if (!value.__chunked) return value;
+  const count = Number(value.chunks) || 0;
+  if (count <= 0) return undefined;
+  const fromChanges = [];
+  for (let index = 0; index < count; index += 1) {
+    const part = changes[`${SYNC_CHUNK_PREFIX}${index}`]?.newValue;
+    if (typeof part !== 'string') return readSyncConfig();
+    fromChanges.push(part);
+  }
+  return JSON.parse(fromChanges.join(''));
+}
+
+async function writeSyncConfig(config) {
+  const { payload, chunkCount } = encodeSyncConfig(config);
+  const previous = await chrome.storage.sync.get([SYNC_CONFIG_KEY]);
+  const previousChunks = previous?.[SYNC_CONFIG_KEY]?.__chunked ? Number(previous[SYNC_CONFIG_KEY].chunks) || 0 : 0;
+  await chrome.storage.sync.set(payload);
+  if (previousChunks > chunkCount) {
+    const stale = [];
+    for (let index = chunkCount; index < previousChunks; index += 1) {
+      stale.push(`${SYNC_CHUNK_PREFIX}${index}`);
+    }
+    await chrome.storage.sync.remove(stale);
   }
 }
 

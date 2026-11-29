@@ -106,6 +106,9 @@ function flushMessageDisplays() {
 
   const ids = [...pendingDisplayUpdates];
   pendingDisplayUpdates.clear();
+  if (state.currentStreamingMessage?.protocol?.apiType === 'responses') {
+    ResponsesProtocol.project(state.currentStreamingMessage);
+  }
   const started = performance.now();
   ids.forEach((id) => updateMessageDisplay(id));
   streamRenderCost = performance.now() - started;
@@ -286,16 +289,22 @@ function setupEventListeners() {
   document.addEventListener('keydown', handleGlobalKeydown);
 
   // Listen for config changes
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  chrome.storage.onChanged.addListener(async (changes, areaName) => {
     if (areaName === 'sync' && changes.config) {
-      state.config = { ...state.config, ...GenerationSettings.migrate(changes.config.newValue), ...pendingConfigChanges };
-      updateModelSelector();
-      updateSystemPromptSelector();
-      updateInputState();
-      renderWelcomeMessage();
-      applyFontSettings();
-      applyTheme();
-      updateMessageAvatars();
+      try {
+        const synced = await resolveSyncedConfigChange(changes);
+        if (!synced) return;
+        state.config = { ...state.config, ...GenerationSettings.migrate(synced), ...pendingConfigChanges };
+        updateModelSelector();
+        updateSystemPromptSelector();
+        updateInputState();
+        renderWelcomeMessage();
+        applyFontSettings();
+        applyTheme();
+        updateMessageAvatars();
+      } catch (error) {
+        console.error('Configuration sync error:', error);
+      }
     }
     if (areaName === 'local') {
       handleStoredChanges(changes);
@@ -331,29 +340,27 @@ function initializeUI() {
 
 async function loadFromStorage() {
   try {
-    const result = await chrome.storage.sync.get(['config']);
+    let syncedConfig = await readSyncConfig();
 
-    if (!result.config) {
+    if (!syncedConfig) {
       const localResult = await chrome.storage.local.get(['config']);
       if (localResult.config) {
-        result.config = localResult.config;
+        syncedConfig = localResult.config;
         try {
-          assertConfigFitsSync(localResult.config);
-          await chrome.storage.sync.set({ config: localResult.config });
+          await writeSyncConfig(localResult.config);
         } catch (error) {
-          showNotification(error.name === 'SyncQuotaError' ? error.message : 'Could not sync your settings. Your local settings are still available.');
+          showNotification(error.name === 'SyncQuotaError' ? error.message : 'Could not sync your settings. Your local settings are still available.', 'error');
         }
       }
     }
 
-    if (result.config) {
-      state.config = { ...state.config, ...GenerationSettings.migrate(result.config) };
-      if (!sameValue(state.config, result.config)) {
+    if (syncedConfig) {
+      state.config = { ...state.config, ...GenerationSettings.migrate(syncedConfig) };
+      if (!sameValue(state.config, syncedConfig)) {
         await GenerationSettings.withLock(async () => {
-          const latest = await chrome.storage.sync.get(['config']);
-          const migrated = GenerationSettings.migrate(latest.config || result.config);
-          assertConfigFitsSync(migrated);
-          if (!sameValue(migrated, latest.config)) await chrome.storage.sync.set({ config: migrated });
+          const latest = await readSyncConfig();
+          const migrated = GenerationSettings.migrate(latest || syncedConfig);
+          if (!sameValue(migrated, latest)) await writeSyncConfig(migrated);
           state.config = { ...state.config, ...migrated };
         });
       }
@@ -362,7 +369,7 @@ async function loadFromStorage() {
     }
   } catch (error) {
     console.error('Configuration load error:', error);
-    showNotification('Could not load settings. Reload SideMind to try again.');
+    showNotification('Could not load settings. Reload SideMind to try again.', 'error');
   }
   try {
     const localResult = await withStorageLock(() => writeLocalChanges(true, { scanAll: true }));
@@ -478,6 +485,9 @@ function withStorageLock(task) {
 
 // Synchronous snapshot of everything this page changed since its last save.
 function collectChanges(includeSessions) {
+  if (includeSessions && state.currentStreamingMessage?.protocol?.apiType === 'responses') {
+    ResponsesProtocol.project(state.currentStreamingMessage);
+  }
   const changes = { sessions: {}, removed: {}, drafts: {} };
   const snapshots = {};
 
@@ -790,17 +800,20 @@ function followStoredSession(id, entry) {
 function handleStoredChanges(changes) {
   if (!storageReady) return;
   let fold = false;
+  let sessionTouched = false;
   Object.entries(changes).forEach(([key, change]) => {
     if (key.startsWith(SESSION_PREFIX)) {
+      sessionTouched = true;
       followStoredSession(key.slice(SESSION_PREFIX.length), change.newValue);
     } else if (key === 'drafts') {
       followStoredDrafts(change.newValue || {});
     } else if (key.startsWith(PENDING_PREFIX) && change.newValue && !key.startsWith(`${PENDING_PREFIX}${pageId}:`)) {
+      sessionTouched = true;
       fold = true;
     }
   });
   if (fold) queueLocalSave(true, true);
-  refreshSessionLocks();
+  if (sessionTouched) refreshSessionLocks();
 }
 
 // With `scanAll` (at load, and when another page left a stash) the whole
@@ -988,16 +1001,15 @@ function persistConfig() {
   const changes = { ...pendingConfigChanges };
   configWriteQueue = configWriteQueue.then(() => GenerationSettings.withLock(async () => {
     try {
-      const result = await chrome.storage.sync.get(['config']);
-      const config = { ...state.config, ...result.config, ...changes };
-      assertConfigFitsSync(config);
-      await chrome.storage.sync.set({ config });
+      const latest = await readSyncConfig();
+      const config = { ...state.config, ...latest, ...changes };
+      await writeSyncConfig(config);
       Object.keys(changes).forEach((key) => {
         if (pendingConfigChanges[key] === changes[key]) delete pendingConfigChanges[key];
       });
     } catch (error) {
       console.error('Configuration save error:', error);
-      showNotification(error.name === 'SyncQuotaError' ? error.message : 'Could not save your selection. Select it again to retry.');
+      showNotification(error.name === 'SyncQuotaError' ? error.message : 'Could not save your selection. Select it again to retry.', 'error');
     }
   }));
 }
@@ -1066,15 +1078,39 @@ const attachmentPreviewUrls = new Map();
 let attachmentPreviewObserver;
 const observedAttachmentImages = new Set();
 
+function attachmentAcceptForProvider(provider = getCurrentProvider()) {
+  const apiType = getApiType(provider);
+  return Object.entries(AttachmentStore.TYPES)
+    .filter(([, mime]) => apiType === 'responses' || mime.startsWith('image/') || mime === 'application/pdf')
+    .map(([extension]) => `.${extension}`)
+    .join(',');
+}
+
+function updateAttachmentAccept() {
+  if (elements.attachmentInput) elements.attachmentInput.accept = attachmentAcceptForProvider();
+}
+
+let dragDropTarget = null;
+let fileDragDepth = 0;
+
+function setDraggingFiles(active) {
+  dragDropTarget?.classList.toggle('dragging-files', active);
+  elements.composer?.classList.toggle('dragging-files', active);
+}
+
 function setupAttachmentListeners() {
-  elements.attachmentInput.accept = Object.keys(AttachmentStore.TYPES).map((extension) => `.${extension}`).join(',');
+  updateAttachmentAccept();
+  dragDropTarget = document.querySelector('.app-container') || elements.composer;
   elements.attachBtn.addEventListener('click', () => elements.attachmentInput.click());
   elements.attachmentInput.addEventListener('change', handleAttachmentSelection);
   elements.messageInput.addEventListener('paste', handleAttachmentPaste);
-  elements.composer.addEventListener('dragover', handleAttachmentDragOver);
-  elements.composer.addEventListener('dragleave', handleAttachmentDragLeave);
-  elements.composer.addEventListener('drop', handleAttachmentDrop);
+  dragDropTarget.addEventListener('dragenter', handleAttachmentDragEnter);
+  dragDropTarget.addEventListener('dragover', handleAttachmentDragOver);
+  dragDropTarget.addEventListener('dragleave', handleAttachmentDragLeave);
+  dragDropTarget.addEventListener('drop', handleAttachmentDrop);
   elements.cancelAttachmentsBtn.addEventListener('click', cancelAttachmentJobs);
+  const previewDialog = document.getElementById('attachmentPreviewDialog');
+  previewDialog?.addEventListener('click', handleAttachmentPreviewBackdrop);
 }
 
 function handleAttachmentSelection() {
@@ -1089,21 +1125,49 @@ function handleAttachmentPaste(event) {
   receiveAttachments(files);
 }
 
+function handleAttachmentDragEnter(event) {
+  if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
+  event.preventDefault();
+  fileDragDepth += 1;
+  setDraggingFiles(true);
+}
+
 function handleAttachmentDragOver(event) {
   if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
   event.preventDefault();
-  elements.composer.classList.add('dragging-files');
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  setDraggingFiles(true);
 }
 
 function handleAttachmentDragLeave(event) {
-  if (!elements.composer.contains(event.relatedTarget)) elements.composer.classList.remove('dragging-files');
+  if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
+  fileDragDepth = Math.max(0, fileDragDepth - 1);
+  if (fileDragDepth === 0 || !dragDropTarget?.contains(event.relatedTarget)) {
+    fileDragDepth = 0;
+    setDraggingFiles(false);
+  }
 }
 
 function handleAttachmentDrop(event) {
+  fileDragDepth = 0;
+  setDraggingFiles(false);
   if (!event.dataTransfer?.files.length) return;
   event.preventDefault();
-  elements.composer.classList.remove('dragging-files');
   receiveAttachments([...event.dataTransfer.files]);
+}
+
+function handleAttachmentPreviewBackdrop(event) {
+  const dialog = event.currentTarget;
+  if (event.target !== dialog) return;
+  const bounds = dialog.getBoundingClientRect();
+  if (
+    event.clientX < bounds.left ||
+    event.clientX > bounds.right ||
+    event.clientY < bounds.top ||
+    event.clientY > bounds.bottom
+  ) {
+    dialog.close();
+  }
 }
 
 function cancelAttachmentJobs() {
@@ -1141,7 +1205,7 @@ async function receiveAttachments(files, editorId = null) {
     }
   } catch (error) {
     console.error('Attachment preparation:', error.name);
-    showNotification(error.message || 'Could not save the attachment. Try again.');
+    showNotification(error.message || 'Could not save the attachment. Try again.', 'error');
   } finally {
     attachmentJobs.delete(job);
     renderDraftAttachments();
@@ -1177,7 +1241,7 @@ async function loadAttachmentPreview(image, ref) {
   } catch (error) { image.alt = `Preview unavailable: ${ref.name}`; }
 }
 
-function renderAttachmentList(container, refs, remove = null) {
+function renderAttachmentList(container, refs, remove = null, { allowDownload = true } = {}) {
   container.replaceChildren();
   refs.forEach((ref, index) => {
     const row = document.createElement('div');
@@ -1211,13 +1275,15 @@ function renderAttachmentList(container, refs, remove = null) {
     label.textContent = `${ref.name} · ${(ref.size / 1024).toFixed(ref.size < 10240 ? 1 : 0)} KB`;
     label.title = ref.name;
     row.appendChild(label);
-    const download = document.createElement('button');
-    download.type = 'button';
-    download.className = 'undo-btn';
-    download.textContent = 'Download';
-    download.setAttribute('aria-label', `Download ${ref.name}`);
-    download.addEventListener('click', () => downloadAttachment(ref));
-    row.appendChild(download);
+    if (allowDownload) {
+      const download = document.createElement('button');
+      download.type = 'button';
+      download.className = 'undo-btn';
+      download.textContent = 'Download';
+      download.setAttribute('aria-label', `Download ${ref.name}`);
+      download.addEventListener('click', () => downloadAttachment(ref));
+      row.appendChild(download);
+    }
     if (remove) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -1237,11 +1303,13 @@ function renderDraftAttachments() {
   const refs = normalizeDraft(state.drafts[state.currentSessionId]).attachments;
   renderAttachmentList(elements.draftAttachments, refs, async (index) => {
     const draft = normalizeDraft(state.drafts[state.currentSessionId]);
-    state.drafts[state.currentSessionId] = { ...draft, attachments: draft.attachments.filter((_, at) => at !== index) };
+    const next = { ...draft, attachments: draft.attachments.filter((_, at) => at !== index) };
+    if (draftHasContent(next)) state.drafts[state.currentSessionId] = next;
+    else delete state.drafts[state.currentSessionId];
     if (!(await persistDrafts())) attachmentSaveFailed = true;
     renderDraftAttachments();
     updateInputState();
-  });
+  }, { allowDownload: false });
   elements.attachmentStatus.hidden = ![...attachmentJobs].some((job) => job.sessionId === state.currentSessionId);
   renderConversationPanel();
 }
@@ -1289,18 +1357,33 @@ async function retainUndoAttachments(value) {
   if (refs.length) await withStorageLock(() => AttachmentStore.pin(`${pageId}:undo`, refs, UNDO_TIMEOUT + 1000));
 }
 
-async function cleanupAttachments() {
+const ATTACHMENT_GC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const ATTACHMENT_GC_STORAGE_KEY = 'sidemind:last-attachment-gc';
+
+async function cleanupAttachments(force = false) {
   if (storageLoadFailed || !storageReady) return;
   try {
+    if (!force) {
+      try {
+        const lastRun = Number(localStorage.getItem(ATTACHMENT_GC_STORAGE_KEY) || 0);
+        if (lastRun && Date.now() - lastRun < ATTACHMENT_GC_INTERVAL_MS) return;
+      } catch {}
+    }
+    if (typeof AttachmentStore.hasRecords === 'function' && !(await AttachmentStore.hasRecords())) {
+      try { localStorage.setItem(ATTACHMENT_GC_STORAGE_KEY, String(Date.now())); } catch {}
+      return;
+    }
     await withStorageLock(async () => {
-      await writeLocalChanges(true, { scanAll: true });
-      const stored = await chrome.storage.local.get(null);
+      // Reuse the recovered storage snapshot from writeLocalChanges instead of
+      // reading and deserializing all of chrome.storage.local a second time.
+      const stored = await writeLocalChanges(true, { scanAll: true });
       const refs = AttachmentStore.references(stored);
       AttachmentStore.references(state.sessions, refs);
       AttachmentStore.references(state.drafts, refs);
       AttachmentStore.references([...externalDrafts.values()], refs);
       await AttachmentStore.collect(refs);
     });
+    try { localStorage.setItem(ATTACHMENT_GC_STORAGE_KEY, String(Date.now())); } catch {}
   } catch (error) { console.warn('Attachment cleanup deferred:', error.name); }
 }
 
@@ -1445,10 +1528,25 @@ async function createNewSession() {
   elements.messageInput.focus({ preventScroll: true });
 }
 
-async function switchSession(sessionId) {
+let pendingStreamSwitch = null;
+
+async function switchSession(sessionId, { force = false } = {}) {
   if (!state.sessions[sessionId] || viewSwitching || navigationRequest) return;
 
   if (sessionId !== state.currentSessionId) {
+    // Workspace keeps history visible at all times: guard against an accidental
+    // single click aborting a long-running generation.
+    if (!force && VIEW === 'workspace' && state.isStreaming && pendingStreamSwitch?.sessionId !== sessionId) {
+      clearTimeout(pendingStreamSwitch?.timer);
+      pendingStreamSwitch = {
+        sessionId,
+        timer: setTimeout(() => { pendingStreamSwitch = null; }, 4000)
+      };
+      showNotification('Response is still generating. Click that conversation again to stop and switch.');
+      return;
+    }
+    clearTimeout(pendingStreamSwitch?.timer);
+    pendingStreamSwitch = null;
     await stopStreamingIfActive();
     clearUndo();
     activateSession(sessionId);
@@ -1842,15 +1940,13 @@ function toolState(item, message) {
     ? 'in_progress' : 'incomplete';
 }
 
-function progressPreview(message) {
-  const parts = displayParts(message);
+function progressPreview(message, parts = displayParts(message)) {
   if (!hasExecutionProgress(parts)) return '';
   const entry = parts.progress.at(-1);
   return (entry.type === 'tool' ? toolSummary(entry.item) : entry.text).replace(/\s+/g, ' ').trim();
 }
 
-function renderReasoningContent(container, message) {
-  const parts = displayParts(message);
+function renderReasoningContent(container, message, parts = displayParts(message)) {
   const timeline = hasExecutionProgress(parts);
   container.classList.toggle('progress-timeline', Boolean(timeline));
   if (!timeline) {
@@ -1944,9 +2040,9 @@ function isStreamingMessage(messageId) {
   return state.currentStreamingMessage?.id === messageId;
 }
 
-function isAwaitingFirstToken(message) {
+function isAwaitingFirstToken(message, parts = displayParts(message)) {
   if (!isStreamingMessage(message.id)) return false;
-  const { content, reasoning, progress } = displayParts(message);
+  const { content, reasoning, progress } = parts;
   return !content.trim() && !reasoning.trim() && !progress?.length;
 }
 
@@ -1990,8 +2086,7 @@ function formatDuration(ms) {
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-function reasoningTitle(message) {
-  const parts = displayParts(message);
+function reasoningTitle(message, parts = displayParts(message)) {
   if (hasExecutionProgress(parts)) {
     const count = parts.progress.filter((entry) => entry.type === 'tool').length;
     const elapsed = isStreamingMessage(message.id) && message.startedAt ? Date.now() - message.startedAt : message.durationMs;
@@ -2009,9 +2104,8 @@ function reasoningTitle(message) {
 }
 
 // Reasoning is considered finished the moment the first visible token lands
-function markStreamProgress(message) {
+function markStreamProgress(message, parts = displayParts(message)) {
   if (!message.startedAt || message.thinkingMs != null) return;
-  const parts = displayParts(message);
   if (!parts.content || (!parts.reasoning && !parts.progress?.length)) return;
 
   message.thinkingMs = Date.now() - message.startedAt;
@@ -2106,12 +2200,17 @@ function decorateCodeBlocks(container) {
   });
 }
 
+const MAX_HIGHLIGHT_CHARS = 50000;
+
 // Returns the language actually used, or '' when the block was left alone
 function highlightCode(code) {
   if (!code || typeof hljs === 'undefined') return '';
 
   const declared = (code.className.match(/language-([\w+#-]+)/) || [])[1];
   if (!declared || declared === 'plaintext') return declared === 'plaintext' ? 'text' : '';
+
+  // Very large code blocks block the main thread synchronously; leave them plain.
+  if (code.textContent.length > MAX_HIGHLIGHT_CHARS) return declared;
 
   // An unknown language would make hljs throw; leave those as plain text
   if (!hljs.getLanguage(declared)) return declared;
@@ -2661,11 +2760,12 @@ function createRemoteImageButton(image) {
 function updateResponseStatus(
   element,
   message,
-  status = element.querySelector('.response-status')
+  status = element.querySelector('.response-status'),
+  parts = displayParts(message)
 ) {
   element.classList.toggle('streaming', isStreamingMessage(message.id));
   if (!status) return;
-  status.textContent = message.error || responseCompletionNotice(message);
+  status.textContent = message.error || responseCompletionNotice(message, parts);
   status.classList.toggle('error', Boolean(message.error));
   status.hidden = !status.textContent;
   const actionName = message.error
@@ -2719,7 +2819,7 @@ async function grantAccessAndRetry(message, element) {
   if (retry) await regenerateMessage(message, retry);
 }
 
-function responseCompletionNotice(message) {
+function responseCompletionNotice(message, parts = displayParts(message)) {
   if (message.role === 'assistant' && message.startedAt && !message.outcome && !isStreamingMessage(message.id)) {
     return remoteBusySessions.has(state.currentSessionId) ? 'Generating in another page…' : 'Generation interrupted · saved partial response. You can retry.';
   }
@@ -2731,7 +2831,9 @@ function responseCompletionNotice(message) {
   if (message.incompleteReason === 'content_filter') return 'The provider filtered this response · it may be incomplete.';
   if (message.incompleteReason) return 'The provider returned an incomplete response. You can retry.';
   if (message.unsupportedOutput?.length) return `The provider returned unsupported output: ${message.unsupportedOutput.join(', ')}. Tool execution is not supported.`;
-  const parts = displayParts(message);
+  if (message.streamParseErrors > 0 && !parts.content.trim() && !parts.reasoning.trim() && !parts.progress?.length) {
+    return 'The provider returned malformed streaming data. Check the API type and Base URL in Settings.';
+  }
   if (message.outcome === 'completed' && !parts.content.trim()) {
     if (hasExecutionProgress(parts)) return 'The provider returned execution progress but no answer text.';
     return parts.reasoning.trim() ? 'The provider returned reasoning but no answer text.' : 'The provider returned no displayable text.';
@@ -2753,9 +2855,9 @@ function updateMessageDisplay(messageId) {
     deferredDisplays.add(messageId);
     return;
   }
-  markStreamProgress(message);
-  const scrollBefore = elements.messagesList.scrollTop;
   const parts = displayParts(message);
+  markStreamProgress(message, parts);
+  const scrollBefore = elements.messagesList.scrollTop;
 
   // Update content
   const contentEl = messageElement.querySelector('.message-content');
@@ -2782,14 +2884,14 @@ function updateMessageDisplay(messageId) {
         // unless the reader scrolled up inside it.
         const pinned =
           reasoningContent.scrollHeight - reasoningContent.scrollTop - reasoningContent.clientHeight < 24;
-        renderReasoningContent(reasoningContent, message);
+        renderReasoningContent(reasoningContent, message, parts);
         if (streaming && pinned) reasoningContent.scrollTop = reasoningContent.scrollHeight;
       }
 
       const title = reasoningSection.querySelector('.reasoning-title');
-      if (title) title.textContent = reasoningTitle(message);
+      if (title) title.textContent = reasoningTitle(message, parts);
       const preview = reasoningSection.querySelector('.progress-preview');
-      if (preview) preview.textContent = progressPreview(message);
+      if (preview) preview.textContent = progressPreview(message, parts);
     }
 
     reasoningSection.classList.toggle('expanded', !message.reasoningCollapsed);
@@ -2804,7 +2906,7 @@ function updateMessageDisplay(messageId) {
   // Waiting indicator
   const indicator = messageElement.querySelector('.typing-indicator');
   if (indicator) {
-    indicator.hidden = !isAwaitingFirstToken(message);
+    indicator.hidden = !isAwaitingFirstToken(message, parts);
   }
 
   const stats = messageElement.querySelector('.message-stats');
@@ -2812,7 +2914,7 @@ function updateMessageDisplay(messageId) {
     applyMessageStats(stats, message);
   }
 
-  updateResponseStatus(messageElement, message);
+  updateResponseStatus(messageElement, message, undefined, parts);
   if (state.userScrolledUp || state.readingResponse) elements.messagesList.scrollTop = scrollBefore;
   scrollToBottom();
 }
@@ -3038,6 +3140,7 @@ function updateModelSelector() {
   elements.modelProvider.textContent = providerName || (hasModels ? 'Select a service' : 'Connect a service in Settings');
   elements.modelSelector.title = modelName
     ? `${modelName} · ${providerName}${getApiType(provider) === 'responses' ? ' · Responses' : ''}` : 'Choose a model and service';
+  updateAttachmentAccept();
   if (!elements.modelPickerPanel.hidden) {
     positionComposerPickers();
     renderModelOptions();
@@ -3368,7 +3471,12 @@ function handleScroll() {
   const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
 
   state.userScrolledUp = distanceFromBottom > 50;
-  if (state.userScrolledUp) state.followOutput = false;
+  if (state.userScrolledUp) {
+    state.followOutput = false;
+  } else if (distanceFromBottom <= 20) {
+    state.readingResponse = false;
+    if (state.isStreaming) state.followOutput = true;
+  }
   updateScrollButton();
 }
 
@@ -3458,9 +3566,9 @@ async function handleOffline() {
   await handleStopGeneration();
 }
 
-function showNotification(text) {
+function showNotification(text, type = 'info') {
   const notification = document.createElement('div');
-  notification.className = 'notification';
+  notification.className = `notification${type === 'error' ? ' error' : ''}`;
   notification.textContent = text;
   elements.notifications.replaceChildren(notification);
   setTimeout(() => notification.remove(), 5000);
@@ -3506,7 +3614,10 @@ function invalidateSessionSearch(id) {
 function sessionSearchText(id) {
   if (sessionSearchCache.has(id)) return sessionSearchCache.get(id);
   const session = state.sessions[id];
-  const text = `${session.title} ${session.messages.map((message) => message.content).join(' ')}`.toLocaleLowerCase();
+  const body = session.messages
+    .map((message) => [message.content, ...(message.attachments || []).map((ref) => ref.name)].filter(Boolean).join(' '))
+    .join(' ');
+  const text = `${session.title} ${body}`.toLocaleLowerCase();
   if (text.length <= MAX_SESSION_SEARCH_CACHE_CHARS / 4) {
     while (sessionSearchCache.size >= MAX_SESSION_SEARCH_CACHE_SIZE || sessionSearchCacheChars + text.length > MAX_SESSION_SEARCH_CACHE_CHARS) {
       invalidateSessionSearch(sessionSearchCache.keys().next().value);
@@ -3518,6 +3629,10 @@ function sessionSearchText(id) {
 }
 
 async function renderChatHistory() {
+  if (document.activeElement?.classList.contains('history-rename-input') &&
+      elements.chatHistoryList?.contains(document.activeElement)) {
+    return;
+  }
   const version = ++historyRenderVersion;
   const query = elements.historySearch.value.trim().toLocaleLowerCase();
   if (query !== historyLastQuery) historyVisibleCount = HISTORY_PAGE_SIZE;
@@ -3582,11 +3697,18 @@ async function renderChatHistory() {
     }
     content.append(title, meta);
     if (query) {
-      const text = session.messages.map((message) => message.content || (message.attachments || []).map((ref) => ref.name).join(' ')).join(' ').replace(/\s+/g, ' ');
-      const start = Math.max(0, text.toLocaleLowerCase().indexOf(query) - 35);
-      const snippet = document.createElement('div'); snippet.className = 'history-snippet';
-      snippet.textContent = `${start ? '…' : ''}${text.slice(start, start + 110)}`;
-      content.appendChild(snippet);
+      const text = session.messages
+        .map((message) => [message.content, ...(message.attachments || []).map((ref) => ref.name)].filter(Boolean).join(' '))
+        .join(' ')
+        .replace(/\s+/g, ' ');
+      const matchIndex = text.toLocaleLowerCase().indexOf(query);
+      if (matchIndex !== -1) {
+        const start = Math.max(0, matchIndex - 35);
+        const snippet = document.createElement('div');
+        snippet.className = 'history-snippet';
+        snippet.textContent = `${start ? '…' : ''}${text.slice(start, start + 110)}`;
+        content.appendChild(snippet);
+      }
     }
     content.addEventListener('click', () => switchSession(sessionId));
     const actions = document.createElement('div');
@@ -3647,7 +3769,8 @@ async function loadMoreChatHistory() {
 }
 
 function renameSession(sessionId, item) {
-  if (viewSwitching || remoteBusySessions.has(sessionId)) { showNotification(REMOTE_BUSY_NOTICE); return; }
+  if (viewSwitching) return;
+  if (remoteBusySessions.has(sessionId)) { showNotification(REMOTE_BUSY_NOTICE, 'error'); return; }
   const session = state.sessions[sessionId];
   const input = document.createElement('input');
   input.className = 'history-rename-input';
@@ -3679,7 +3802,9 @@ function renameSession(sessionId, item) {
         });
       }
       renderChatHistory();
-      (elements.historySearchContainer.hidden ? elements.workspaceSearchBtn : elements.historySearch).focus();
+      if (!document.activeElement || document.activeElement === document.body) {
+        (elements.historySearchContainer.hidden ? elements.workspaceSearchBtn : elements.historySearch).focus();
+      }
     },
     { once: true }
   );
@@ -3746,6 +3871,12 @@ function serverConversationNotice(provider = getCurrentProvider(), session = sta
   return '';
 }
 
+async function hasPendingStashes() {
+  if (typeof chrome?.storage?.local?.getKeys !== 'function') return true;
+  const keys = await chrome.storage.local.getKeys();
+  return keys.some((key) => key.startsWith(PENDING_PREFIX) || key.startsWith(LEGACY_PENDING_PREFIX));
+}
+
 // Hold a separate lock through the whole turn. The storage lock still only
 // covers read/merge/write, so saving drafts in other chats stays responsive.
 async function sendMessageToAPI(draft = null, revision = null) {
@@ -3758,7 +3889,8 @@ async function sendMessageToAPI(draft = null, revision = null) {
   updateInputState();
   try {
     await withSessionLock(sessionId, async () => {
-      if (!(await queueLocalSave(true, true))) throw new Error('Could not save this conversation. Your draft is kept. Retry saving first.');
+      const scanAll = await hasPendingStashes();
+      if (!(await queueLocalSave(true, scanAll))) throw new Error('Could not save this conversation. Your draft is kept. Retry saving first.');
       if (sessionId !== state.currentSessionId || !state.sessions[sessionId]) return;
       const stored = await chrome.storage.local.get([SESSION_PREFIX + sessionId]);
       if (sessionId !== state.currentSessionId) return;
@@ -3778,7 +3910,7 @@ async function sendMessageToAPI(draft = null, revision = null) {
     });
   } catch (error) {
     console.error('Preparing conversation:', error.name);
-    showNotification(error.message);
+    showNotification(error.message, 'error');
   } finally {
     state.isAcquiring = false;
     updateInputState(true);
@@ -3799,6 +3931,8 @@ async function sendPreparedMessage(draft = null, revision = null) {
   }
   state.generationDone = new Promise((resolve) => { state.resolveGeneration = resolve; });
   state.userScrolledUp = false;
+  state.readingResponse = false;
+  state.followOutput = false;
   state.abortController = new AbortController();
   state.isStreaming = true;
   state.isPreparing = true;
@@ -3851,7 +3985,7 @@ async function sendPreparedMessage(draft = null, revision = null) {
     if (error.name !== 'AbortError') {
       console.error('Message failed:', error.name);
       if (assistantMessage) await handleApiError(error, provider);
-      else showNotification(error.message);
+      else showNotification(error.message, 'error');
     }
   } finally {
     try {
@@ -3965,7 +4099,11 @@ async function streamResponse(provider, assistantMessage, signal, preparedContex
     if (!response) return;
     assistantMessage.requestId = response.headers.get('x-request-id') || undefined;
     watchdog.touch();
-    if (body.stream) {
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html')) {
+      throw new Error('The provider returned an HTML page instead of an API response. Check your Base URL in Settings.');
+    }
+    if (body.stream && !contentType.includes('application/json')) {
       await processStream(response, assistantMessage, watchdog.signal, adapter, watchdog.touch);
     } else {
       await processNonStream(response, assistantMessage, watchdog.signal, adapter);
@@ -4038,7 +4176,7 @@ async function processStream(response, message, signal, adapter, onProgress = ()
         buffer += decoder.decode();
         // Tolerate providers that omit the final blank line.
         if (buffer.trim()) {
-          processStreamEvent(buffer, message, adapter);
+          processStreamEvent(buffer, message, adapter, true);
         }
         if (!message.streamComplete) { message.completionUnconfirmed = true; message.outcome = 'unconfirmed'; }
         break;
@@ -4054,7 +4192,7 @@ async function processStream(response, message, signal, adapter, onProgress = ()
           await reader.cancel();
           throw new DOMException('Aborted', 'AbortError');
         }
-        processStreamEvent(event, message, adapter);
+        processStreamEvent(event, message, adapter, true);
         if (message.streamEnded) break;
       }
       // [DONE] and Responses terminal events end the request even if a proxy
@@ -4070,11 +4208,14 @@ async function processStream(response, message, signal, adapter, onProgress = ()
     } catch (cancelError) {}
     throw error;
   } finally {
+    if (message.protocol?.apiType === 'responses') {
+      ResponsesProtocol.project(message);
+    }
     reader.releaseLock();
   }
 }
 
-function processStreamEvent(event, message, adapter) {
+function processStreamEvent(event, message, adapter, deferProject = false) {
   const dataLines = [];
   let eventType = '';
   for (const line of event.split(/\r?\n/)) {
@@ -4108,7 +4249,7 @@ function processStreamEvent(event, message, adapter) {
 
   if (!parsed.type && eventType) parsed.type = eventType;
 
-  if (adapter.applyStreamEvent(parsed, message)) {
+  if (adapter.applyStreamEvent(parsed, message, { deferProject })) {
     scheduleMessageDisplay(message.id);
   }
 }
@@ -4162,9 +4303,9 @@ function applyChatStreamEvent(parsed, message) {
 
 // Responses API: semantic events, each payload carries its own `type`.
 // Only text/reasoning deltas and terminal events are meaningful here.
-function applyResponsesStreamEvent(parsed, message) {
+function applyResponsesStreamEvent(parsed, message, options = {}) {
   try {
-    return ResponsesProtocol.applyEvent(parsed, message);
+    return ResponsesProtocol.applyEvent(parsed, message, options);
   } finally {
     if (message.protocol?.usage) message.usage = readUsage(message.protocol.usage);
   }
@@ -4182,6 +4323,13 @@ async function processNonStream(response, message, signal, adapter) {
 
 // Chat Completions: a single choices[0].message object
 function applyChatResponse(data, message) {
+  if (data?.error) {
+    const detail = typeof data.error === 'string' ? data.error : data.error.message || 'Unknown API error';
+    const error = new Error(`API Error: ${detail}`);
+    error.code = data.error.code || null;
+    error.param = data.error.param || null;
+    throw error;
+  }
   message.usage = readUsage(data.usage);
 
   const msg = data.choices?.[0]?.message;
@@ -4533,8 +4681,20 @@ async function makeApiRequest(provider, endpoint, body, signal) {
     });
 
     if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
-      const detail = String(payload?.error?.message || response.statusText || 'Request failed');
+      const rawText = await response.text().catch(() => '');
+      let payload = {};
+      if (rawText) {
+        try { payload = JSON.parse(rawText); } catch {}
+      }
+      const detail = String(
+        payload?.error?.message ||
+        (typeof payload?.error === 'string' ? payload.error : '') ||
+        payload?.message ||
+        payload?.detail ||
+        rawText.trim().slice(0, 300) ||
+        response.statusText ||
+        'Request failed'
+      );
       const error = new Error(`API Error (${response.status}): ${detail}`);
       error.status = response.status;
       error.code = payload?.error?.code || null;
@@ -4569,6 +4729,9 @@ async function cleanupStreaming(messageId, preparationError = null) {
   stopStreamTicker();
   pendingDisplayUpdates.delete(messageId);
   flushMessageDisplays();
+  if (message?.protocol?.apiType === 'responses') {
+    ResponsesProtocol.project(message);
+  }
   // Also after a stop, timeout or error, which skip the end of streamResponse
   if (message) processThinkTags(message);
   finalizeTiming(messageId);
@@ -4617,6 +4780,13 @@ async function cleanupStreaming(messageId, preparationError = null) {
   // goes into the cache, code blocks get their copy buttons, the reasoning
   // header settles on its final duration.
   updateMessageDisplay(messageId);
+  if (elements.messagesList) {
+    const { scrollTop, scrollHeight, clientHeight } = elements.messagesList;
+    if (scrollHeight - scrollTop - clientHeight <= 50) {
+      state.readingResponse = false;
+      updateScrollButton();
+    }
+  }
   updateInputState();
   elements.generationStatus.textContent = message?.error
     ? historyIsServerManaged() ? 'Server response interrupted · check the server before starting a new chat' : 'Response interrupted · retry is available'
@@ -4731,6 +4901,9 @@ function isContextLimitError(error) {
 
 function getErrorMessage(error) {
   if (error.name === 'TimeoutError') return error.message;
+  if (/iso-8859-1|invalid header/i.test(error.message || '')) {
+    return 'Your API key contains unsupported characters. Check it in Settings.';
+  }
   if (isContextLimitError(error)) return 'This conversation exceeds the model’s context limit. Start a new chat or shorten your messages before retrying.';
   // A rejected message or attachment is fixed in the chat, not in Settings: show the provider's reason.
   if (/^input\b/.test(error.param || '') && error.message.startsWith('API Error')) return error.message;
@@ -5049,10 +5222,16 @@ function renderConversationPanel() {
 
 // Only drafts without pending local edits can be replaced by an external save.
 function followStoredDrafts(drafts) {
+  let changed = false;
+  let historyDraftChanged = false;
+  let currentDraftChanged = false;
   for (const id of new Set([...Object.keys(savedDrafts), ...Object.keys(drafts)])) {
     const next = drafts[id];
     if (sameValue(next, savedDrafts[id])) continue;
+    changed = true;
     const mine = state.drafts[id];
+    if (draftHasContent(next) !== draftHasContent(savedDrafts[id])) historyDraftChanged = true;
+    if (id === state.currentSessionId) currentDraftChanged = true;
     if (sameValue(mine, next) || (!viewSwitching && sameValue(mine, savedDrafts[id]))) {
       if (next === undefined) delete state.drafts[id];
       else state.drafts[id] = structuredClone(next);
@@ -5064,9 +5243,10 @@ function followStoredDrafts(drafts) {
     if (next === undefined) delete savedDrafts[id];
     else savedDrafts[id] = structuredClone(next);
   }
+  if (!changed) return;
   updateDraftConflict();
-  refreshHistory();
-  renderConversationPanel();
+  if (historyDraftChanged) refreshHistory();
+  if (currentDraftChanged) renderConversationPanel();
 }
 
 function protectExternalDraft(id) {
@@ -5268,7 +5448,7 @@ async function switchView() {
     if (VIEW === 'sidebar' && result.closed === false) showNotification('Opened in full page. You can close this sidebar when ready.');
   } catch (error) {
     console.error('Switching SideMind view:', error);
-    showNotification(error.message || 'Could not open the other view. Please try again.');
+    showNotification(error.message || 'Could not open the other view. Please try again.', 'error');
   } finally {
     viewSwitching = false;
     app.inert = false;

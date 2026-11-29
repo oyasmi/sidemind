@@ -1730,20 +1730,21 @@ browserTest('selected text and source append to a draft once and never auto-send
   await page.close();
 });
 
-browserTest('UTF-8 sync quota errors keep role edits available for correction', async () => {
+browserTest('UTF-8 sync quota shards large roles and keeps oversized role edits available for correction', async () => {
   const { page, errors } = await openPage('options');
   await openSettingsSection(page, 'roles');
-    await page.locator('#addPromptBtn').click();
-  await page.locator('#promptName').fill('Large role');
-  await page.locator('#promptContent').fill('中文'.repeat(2500));
+  await page.locator('#addPromptBtn').click();
+  await page.locator('#promptName').fill('Oversized role');
+  await page.locator('#promptContent').fill('中文'.repeat(20000));
   await page.locator('#promptSaveBtn').click();
-  await page.waitForFunction(() => document.querySelector('#promptModal .modal-error').textContent.includes('8 KB'));
+  await page.waitForFunction(() => document.querySelector('#promptModal .modal-error').textContent.includes('96 KB'));
   assert.equal(await page.locator('#promptModal').evaluate((dialog) => dialog.open), true);
   assert.equal(await page.evaluate(() => window.__storage.sync.config.systemPrompts.length), 1);
-  await page.locator('#promptContent').fill('A concise role');
+  await page.locator('#promptContent').fill('中文'.repeat(2500));
   await page.locator('#promptSaveBtn').click();
   await page.waitForFunction(() => !document.querySelector('#promptModal').open);
-  assert.equal(await page.evaluate(() => window.__storage.sync.config.systemPrompts.length), 2);
+  assert.equal(await page.evaluate(() => window.__storage.sync.config.__chunked), true);
+  assert.equal(await page.evaluate(() => config.systemPrompts.length), 2);
   assert.deepEqual(errors, []);
   await page.close();
 });

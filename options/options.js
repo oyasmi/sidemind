@@ -206,22 +206,21 @@ function showSettingsSection() {
 // ===== Storage and feedback =====
 async function loadConfig() {
   try {
-    const result = await chrome.storage.sync.get(['config']);
-    if (result.config) {
-      config = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...result.config });
+    const synced = await readSyncConfig();
+    if (synced) {
+      config = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...synced });
     } else {
       const local = await chrome.storage.local.get(['config']);
       if (local.config) {
         config = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...local.config });
-        assertConfigFitsSync(config);
-        await chrome.storage.sync.set({ config });
+        await writeSyncConfig(config);
         await chrome.storage.local.remove(['config']);
       }
     }
     await GenerationSettings.withLock(async () => {
-      const latest = await chrome.storage.sync.get(['config']);
-      const migrated = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...(latest.config || config) });
-      if (!sameValue(latest.config, migrated)) { assertConfigFitsSync(migrated); await chrome.storage.sync.set({ config: migrated }); }
+      const latest = await readSyncConfig();
+      const migrated = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...(latest || config) });
+      if (!sameValue(latest, migrated)) await writeSyncConfig(migrated);
       config = migrated;
     });
   } catch (error) {
@@ -285,15 +284,14 @@ async function saveConfig(candidate = config, replace = false) {
   const keys = Array.from(new Set([...changedKeys, ...pendingPreferenceKeys]));
   let written;
   const write = saveQueue.then(() => GenerationSettings.withLock(async () => {
-    const latest = await chrome.storage.sync.get(['config']);
-    written = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...(latest?.config || config) });
+    const latest = await readSyncConfig();
+    written = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...(latest || config) });
     keys.forEach((key) => {
       written[key] = key === 'providers' && !replace ? mergeConfigEdit(baseline[key], snapshot[key], written[key]) : snapshot[key];
     });
     parameterChanges.forEach((change) => applyParameterChange(written, change));
     repairSelection(written);
-    assertConfigFitsSync(written);
-    await chrome.storage.sync.set({ config: written });
+    await writeSyncConfig(written);
   }));
   saveQueue = write.catch(() => {});
   try {
@@ -320,12 +318,20 @@ async function saveConfig(candidate = config, replace = false) {
   }
 }
 
-function handleConfigurationChange(changes, area) {
+async function handleConfigurationChange(changes, area) {
   if (area !== 'sync' || !changes.config?.newValue) return;
+  let synced;
+  try {
+    synced = await resolveSyncedConfigChange(changes);
+  } catch (error) {
+    console.error('Configuration sync error:', error);
+    return;
+  }
+  if (!synced) return;
   const unsaved = Object.fromEntries(
     Array.from(pendingPreferenceKeys).map((key) => [key, config[key]])
   );
-  config = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...changes.config.newValue, ...unsaved });
+  config = GenerationSettings.migrate({ ...structuredClone(DEFAULT_CONFIG), ...synced, ...unsaved });
   pendingParameterChanges.forEach((change) => applyParameterChange(config, change));
   applyTheme();
   updateFontPreview();
@@ -588,7 +594,9 @@ function renderGenerationParameters() {
   };
   elements.streamSelector.checked = values.stream;
   renderTemperature();
-  elements.maxCompletionTokensInput.value = values.max_completion_tokens ?? '';
+  if (document.activeElement !== elements.maxCompletionTokensInput) {
+    elements.maxCompletionTokensInput.value = values.max_completion_tokens ?? '';
+  }
   elements.reasoningEffortSelector.value = values.reasoning_effort || '';
   elements.reasoningSummarySelector.value = values.reasoning_summary || 'off';
   elements.reasoningContextSelector.value = values.reasoning_context || '';
@@ -614,11 +622,16 @@ function renderGenerationParameters() {
     mode.hidden = generationScope === 'global';
     const inherited = generationScope !== 'global' && !(key in target);
     mode.value = inherited ? 'inherit' : target[key] == null && key !== 'stream' ? 'default' : 'custom';
-    control.disabled = inherited || (key !== 'stream' && values[key] == null);
-    if (generationScope === 'global' && key !== 'temperature') control.disabled = false;
+    // Only disable controls when inherited (or the temperature slider when omitted).
+    // Keeping non-inherited fields enabled allows clearing and retyping values cleanly.
+    if (key === 'temperature') {
+      control.disabled = inherited || values.temperature == null;
+      elements.temperatureDefaultToggle.disabled = inherited;
+    } else {
+      control.disabled = inherited;
+    }
     origin.textContent = `Effective value from ${origins[key] || 'model default'}`;
     origin.hidden = generationScope === 'global';
-    if (key === 'temperature') elements.temperatureDefaultToggle.disabled = inherited;
   });
   elements.generationScopeHelp.textContent = 'Model overrides take priority over provider settings. Upgraded providers keep their previous values; use inherited settings to reset them.';
   elements.resetGenerationScope.textContent = generationScope === 'global' ? 'Use model defaults' : 'Use inherited settings';
@@ -714,6 +727,9 @@ function setDialogBusy(dialog, busy, label = 'Saving…') {
   dialog.querySelectorAll('input, textarea, select').forEach((field) => {
     field.disabled = busy;
   });
+  if (!busy && dialog === elements.providerModal) {
+    elements.providerServerConversation.disabled = elements.providerApiType.value !== 'responses';
+  }
 }
 
 function confirmAction(title, description, label = 'Continue') {
@@ -842,13 +858,21 @@ function renderModelsList(models) {
   );
 }
 
+function normalizeApiKey(raw) {
+  return String(raw || '').trim().replace(/^bearer\s+/i, '').trim();
+}
+
+function hasInvalidHeaderChars(value) {
+  return /[^\x21-\x7e]/.test(value);
+}
+
 function createModelField(name = '', id = '') {
   const item = document.createElement('div');
   item.className = 'model-item';
   [
-    ['model-name', 'Display name', name],
-    ['model-id', 'Model ID', id]
-  ].forEach(([className, label, value]) => {
+    ['model-name', 'Display name', 'Display name (optional)', name, false],
+    ['model-id', 'Model ID', 'Model ID', id, true]
+  ].forEach(([className, label, placeholder, value, required]) => {
     const field = document.createElement('label');
     field.className = 'model-field';
     const caption = document.createElement('span');
@@ -857,16 +881,23 @@ function createModelField(name = '', id = '') {
     const input = document.createElement('input');
     input.className = className;
     input.type = 'text';
-    input.placeholder = label;
+    input.placeholder = placeholder;
     input.setAttribute('aria-label', label);
     input.value = value;
-    input.required = true;
+    input.required = required;
     if (className === 'model-id') input.setAttribute('list', 'modelSuggestions');
     field.append(caption, input);
     item.appendChild(field);
   });
   // Picking an ID from the suggestions is usually all a model needs
   const [nameInput, idInput] = item.querySelectorAll('input');
+  let syncedName = !nameInput.value.trim() || nameInput.value.trim() === idInput.value.trim();
+  nameInput.addEventListener('input', () => {
+    syncedName = !nameInput.value.trim();
+  });
+  idInput.addEventListener('input', () => {
+    if (syncedName) nameInput.value = idInput.value.trim();
+  });
   idInput.addEventListener('change', () => {
     if (!nameInput.value.trim()) nameInput.value = idInput.value.trim();
   });
@@ -924,7 +955,11 @@ function resetConnectionCheck() {
 async function checkConnection() {
   const revision = ++connectionCheckRevision;
   const baseUrl = normalizeBaseUrl(elements.providerBaseUrl.value);
-  const apiKey = elements.providerApiKey.value.trim();
+  const apiKey = normalizeApiKey(elements.providerApiKey.value);
+  if (apiKey && hasInvalidHeaderChars(apiKey)) {
+    setConnectionStatus('API key cannot contain spaces or non-ASCII characters.', 'error');
+    return;
+  }
   let validUrl = false;
   try {
     validUrl = ['http:', 'https:'].includes(new URL(baseUrl).protocol);
@@ -951,9 +986,21 @@ async function checkConnection() {
     });
     if (revision !== connectionCheckRevision) return;
     if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
+      const rawText = await response.text().catch(() => '');
       if (revision !== connectionCheckRevision) return;
-      const detail = redact(payload?.error?.message || response.statusText || '');
+      let payload = {};
+      if (rawText) {
+        try { payload = JSON.parse(rawText); } catch {}
+      }
+      const detail = redact(
+        payload?.error?.message ||
+        (typeof payload?.error === 'string' ? payload.error : '') ||
+        payload?.message ||
+        payload?.detail ||
+        rawText.trim().slice(0, 200) ||
+        response.statusText ||
+        ''
+      );
       setConnectionStatus(
         [401, 403].includes(response.status)
           ? `The provider rejected this API key (${response.status}).`
@@ -1004,12 +1051,20 @@ async function saveProvider() {
     elements.providerForm.reportValidity();
     return;
   }
+  const apiKey = normalizeApiKey(elements.providerApiKey.value);
+  if (apiKey && hasInvalidHeaderChars(apiKey)) {
+    showDialogError(
+      elements.providerModal,
+      'API key cannot contain spaces or non-ASCII characters. Check for extra text or quotes.'
+    );
+    return;
+  }
   const data = {
     id: editingProviderId || crypto.randomUUID(),
     name: sanitizeInput(elements.providerName.value),
     avatarEmoji: normalizeAvatarEmoji(elements.providerAvatarEmoji.value),
     baseUrl: normalizeBaseUrl(elements.providerBaseUrl.value),
-    apiKey: elements.providerApiKey.value.trim(),
+    apiKey,
     apiType: elements.providerApiType.value === 'responses' ? 'responses' : 'chat',
     serverConversation: elements.providerApiType.value === 'responses' && elements.providerServerConversation.checked,
     reasoningFormat: elements.providerThinkTags?.checked ? 'think-tags' : 'structured',
@@ -1017,7 +1072,7 @@ async function saveProvider() {
       const id = item.querySelector('.model-id').value.trim();
       const previous = config.providers.find((provider) => provider.id === editingProviderId)?.models.find((model) => model.id === id);
       return {
-        name: item.querySelector('.model-name').value.trim(), id,
+        name: item.querySelector('.model-name').value.trim() || id, id,
         ...(previous?.parameters ? { parameters: structuredClone(previous.parameters) } : {})
       };
     })
@@ -1026,7 +1081,7 @@ async function saveProvider() {
     !data.name ||
     !data.apiKey ||
     !data.models.length ||
-    data.models.some((model) => !model.name || !model.id)
+    data.models.some((model) => !model.id)
   ) {
     showDialogError(
       elements.providerModal,
