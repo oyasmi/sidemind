@@ -5,12 +5,34 @@ const { test, before, after } = require('node:test');
 const { createServer } = require('node:http');
 const { readFileSync } = require('node:fs');
 const { resolve, extname } = require('node:path');
-let chromium;
-try {
-  ({ chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright'));
-} catch {}
+function loadChromium() {
+  const configured = process.env.PLAYWRIGHT_MODULE;
+  const target = configured || 'playwright';
+  let playwright;
+  try {
+    playwright = require(target);
+  } catch (error) {
+    // An explicit module that cannot be loaded must fail the file. Swallowing
+    // it would report every browser check as an intentional skip.
+    if (!configured && error && error.code === 'MODULE_NOT_FOUND') return null;
+    throw error;
+  }
+  if (typeof playwright?.chromium?.launch !== 'function') {
+    throw new Error(`Playwright module "${target}" did not export chromium.launch. Browser checks will not be skipped.`);
+  }
+  return playwright.chromium;
+}
+const chromium = loadChromium();
 const browserTest = (name, fn) =>
   test(name, { skip: !chromium && 'Install Playwright to run browser checks (see README)' }, fn);
+
+test('a configured Playwright module loads the browser suite instead of skipping it', () => {
+  if (process.env.PLAYWRIGHT_MODULE || chromium) {
+    assert.equal(typeof chromium?.launch, 'function');
+  } else {
+    assert.equal(chromium, null);
+  }
+});
 const root = resolve(__dirname, '..');
 let browser;
 let server;
@@ -1178,20 +1200,33 @@ browserTest('Markdown cannot inject page controls, styles, or executable URLs', 
   await startResponse(page);
   await page.evaluate(() =>
     window.__stream.delta(
-      '<form><input autofocus id="intruder"></form><style>body{display:none}</style><script>alert(1)</script>\n\n[Unsafe](javascript:alert(1))\n\n**Readable content**'
+      [
+        '<form><input autofocus id="intruder"></form><style>body{display:none}</style><script>alert(1)</script>',
+        '[Unsafe](javascript:alert(1))',
+        '[Case](JaVaScRiPt:alert(1))',
+        '[Data](data:text/html,hi)',
+        '[Mail](mailto:person@example.com)',
+        '[Safe](https://example.com/safe)',
+        '![Remote](https://example.com/pixel.png)',
+        '<img src="https://example.com/y.png" onerror="alert(1)">',
+        '<iframe src="https://example.com/frame"></iframe>',
+        '<a href="https://example.com/ok" onclick="alert(1)">click</a>',
+        '**Readable content**'
+      ].join('\n\n')
     )
   );
   await page.evaluate(() => window.__stream.complete());
   await page.waitForFunction(() => !state.isStreaming);
   assert.equal(
-    await page
-      .locator(
-        '.message-content form, .message-content input, .message-content style, .message-content script'
-      )
-      .count(),
+    await page.locator('.message-content form, .message-content input, .message-content style, .message-content script, .message-content iframe, .message-content [onerror], .message-content [onclick]').count(),
     0
   );
-  assert.equal(await page.locator('.message-content a').getAttribute('href'), null);
+  const hrefs = await page.locator('.message-content a[href]').evaluateAll((links) => links.map((link) => link.getAttribute('href')));
+  assert.deepEqual(hrefs.sort(), ['https://example.com/ok', 'https://example.com/safe', 'mailto:person@example.com']);
+  assert.equal(await page.locator('.message-content a[href="https://example.com/safe"]').getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await page.locator('.message-content a[href="https://example.com/safe"]').getAttribute('target'), '_blank');
+  assert.equal(await page.locator('.message-content img[src]').count(), 0);
+  assert.equal(await page.locator('.message-content .remote-image-btn').count(), 2);
   assert.match(await page.locator('.message.assistant').textContent(), /Readable content/);
   assert.deepEqual(errors, []);
   await page.close();
@@ -1338,6 +1373,18 @@ browserTest(
       await chat.waitForFunction(() => elements.messageInput.value === 'Returned safely with my attachment');
       assert.equal(await workspace.evaluate(() => Boolean(elements.notifications.textContent)), false, 'sidebar open succeeds from the click gesture');
       assert.equal(await chat.evaluate(() => normalizeDraft(state.drafts[state.currentSessionId]).attachments.length), 1);
+      await chat.evaluate(() => {
+        const probe = document.createElement('div');
+        probe.id = 'sanitizerProbe';
+        probe.innerHTML = renderMarkdown('[ext](chrome-extension://evil/steal.html)\n\n[self](sidebar.html)\n\n[parent](../options/options.html)\n\n[js](javascript:alert(1))\n\n[ok](https://example.com/safe)');
+        decorateMarkdown(probe, true);
+        document.body.appendChild(probe);
+      });
+      assert.deepEqual(
+        await chat.locator('#sanitizerProbe a[href]').evaluateAll((links) => links.map((link) => link.getAttribute('href'))),
+        ['https://example.com/safe']
+      );
+      await chat.evaluate(() => document.getElementById('sanitizerProbe').remove());
       assert.deepEqual(errors, []);
     } finally {
       await context?.close();

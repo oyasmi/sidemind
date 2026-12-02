@@ -4666,8 +4666,23 @@ function buildEndpointUrl(provider, endpoint) {
   return `${base}${endpoint}`;
 }
 
+function validateProviderUrl(target) {
+  let url;
+  try {
+    url = new URL(target);
+  } catch {
+    url = null;
+  }
+  // Storage is not rechecked on every send. A relative or non-HTTP value would
+  // otherwise be fetched against the extension origin.
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:') || !url.host || url.username || url.password || url.search || url.hash) {
+    throw new Error('Provider base URL must be an http(s) address without credentials, a query, or a fragment.');
+  }
+}
+
 async function makeApiRequest(provider, endpoint, body, signal) {
   const url = buildEndpointUrl(provider, endpoint);
+  validateProviderUrl(url);
 
   try {
     const response = await fetch(url, {

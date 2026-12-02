@@ -34,7 +34,11 @@ try {
 // CORS headers. Permissions are per device: they do not sync with settings.
 function providerOrigins(baseUrl) {
   try {
-    return [`${new URL(baseUrl).origin}/*`];
+    const url = new URL(baseUrl);
+    // blob:https://host/... reports that https origin. Asking for it would
+    // grant a real host because a non-HTTP base URL was pasted.
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.host || url.username || url.password) return [];
+    return [`${url.origin}/*`];
   } catch {
     return [];
   }

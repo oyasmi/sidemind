@@ -277,6 +277,10 @@ response modes, SSE chunk boundaries, cancellation, request and idle timeouts,
 terminal events, output limits, and the selection context menu.
 They also cover structured Responses replay, compatible context boundaries,
 authoritative snapshots, false completion markers and generation-setting migration.
+Service-worker checks cover per-window navigation ordering, cross-window
+isolation, rejected targets, acknowledgement timeouts and selection URL schemes.
+Request checks refuse a non-HTTP provider URL before any fetch and keep the API
+key out of the stored transcript.
 Responses progress checks cover ordered reasoning, commentary and `mcp_call` items,
 tool details during streaming and reload, and tool-only replies stopped mid-run.
 Server-conversation checks cover creation and persistence, current-turn input,
@@ -291,6 +295,9 @@ npm install --prefix /tmp/sidemind-browser-tests playwright
 PLAYWRIGHT_MODULE=/tmp/sidemind-browser-tests/node_modules/playwright \
   node --test tests/ui.test.cjs
 ```
+
+If `PLAYWRIGHT_MODULE` is set and that module does not export Playwright, the
+command fails instead of skipping the browser checks.
 
 Set `CHROMIUM_PATH` to an existing Chromium executable to use it instead of the
 Playwright download. Set `UI_SCREENSHOTS` to an existing directory to save visual
